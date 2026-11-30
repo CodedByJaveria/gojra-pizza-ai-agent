@@ -1,0 +1,18 @@
+# Python cache and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Local secrets and configuration
+.env
+.env.*
+!.env.example
+
+# ChromaDB is generated locally from knowledge_base.py
+chroma_db/
+
+# Local logs and editor settings
+*.log
+.vscode/
