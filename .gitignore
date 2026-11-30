@@ -12,6 +12,9 @@ env/
 
 # ChromaDB is generated locally from knowledge_base.py
 chroma_db/
+pizza_assistant.sqlite3
+pizza_assistant.sqlite3-shm
+pizza_assistant.sqlite3-wal
 
 # Local logs and editor settings
 *.log

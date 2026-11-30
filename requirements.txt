@@ -3,4 +3,8 @@ uvicorn
 chromadb
 scikit-learn
 numpy
+langchain
+langchain-chroma
+langchain-google-genai
+python-dotenv
 

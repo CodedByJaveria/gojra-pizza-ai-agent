@@ -3,17 +3,26 @@ import base64
 import hashlib
 import hmac
 import os
+import secrets
 from urllib.parse import parse_qs
 from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 from xml.sax.saxutils import escape
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
-from knowledge_base import PAYMENT_METHODS, PIZZA_MENU, SIZE_UPCHARGES, get_collection, search_knowledge
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent / ".env")
+except ImportError:
+    pass
+
+from knowledge_base import CRUST_OPTIONS, DEAL_MENU, DRINK_MENU, PAYMENT_METHODS, PIZZA_MENU, SIZE_UPCHARGES, get_collection, search_knowledge
+from rag_service import answer_shop_question
 from language_support import detect_language
 from order_flow import (
     get_session,
@@ -23,6 +32,18 @@ from order_flow import (
     prompt_for_field,
     ORDER_EVENTS,
     SESSIONS,
+)
+from storage import (
+    count_orders,
+    get_call_event,
+    initialize_storage,
+    list_active_sessions,
+    list_call_events,
+    list_order_events,
+    save_call_event,
+    save_order_event,
+    save_session,
+    update_order_status,
 )
 
 PAYMENT_PATTERN = re.compile(
@@ -55,6 +76,29 @@ class WebsiteOrderRequest(BaseModel):
     quantity: int = Field(ge=1, le=20)
     fulfillment: str
     address: str | None = Field(default=None, max_length=300)
+
+
+class OrderStatusUpdate(BaseModel):
+    status: str
+
+
+dashboard_security = HTTPBasic(auto_error=False)
+ALLOWED_ORDER_STATUSES = {
+    "Needs shop confirmation", "Confirmed", "Preparing", "Ready", "Completed", "Cancelled", "Demo only"
+}
+
+
+def require_dashboard_auth(credentials: HTTPBasicCredentials | None = Depends(dashboard_security)):
+    expected_user = os.getenv("DASHBOARD_USERNAME", "").strip()
+    expected_password = os.getenv("DASHBOARD_PASSWORD", "")
+    if not expected_user or not expected_password:
+        raise HTTPException(status_code=503, detail="Set DASHBOARD_USERNAME and DASHBOARD_PASSWORD before opening the staff dashboard.")
+    if credentials is None or not (
+        secrets.compare_digest(credentials.username, expected_user)
+        and secrets.compare_digest(credentials.password, expected_password)
+    ):
+        raise HTTPException(status_code=401, detail="Staff login required", headers={"WWW-Authenticate": "Basic"})
+    return credentials.username
 
 
 def _resolve_session_id(raw_session_id: str | None) -> str:
@@ -93,6 +137,7 @@ async def _voice_form(request: Request) -> dict[str, str]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    initialize_storage()
     # Make sure the ChromaDB knowledge base is initialized on startup
     get_collection()
     yield
@@ -107,7 +152,7 @@ CALL_EVENTS: list[dict[str, str]] = []
 
 
 @app.get("/dashboard", include_in_schema=False)
-def dashboard():
+def dashboard(_: str = Depends(require_dashboard_auth)):
     return FileResponse(Path(__file__).parent / "dashboard.html")
 
 
@@ -125,11 +170,16 @@ def customer_order_page():
 def customer_menu():
     return {
         "shop": "Gojra Pizza",
+        "currency": "PKR",
+        "prices_are_demo": True,
         "items": [
-            {"id": key, "name": item["name"], "description": item.get("description", "Freshly made to order")}
+            {"id": key, "name": item["name"], "description": item.get("description", "Demo menu item; confirm ingredients with the shop."), "sample_price_pkr": item["base_price"]}
             for key, item in PIZZA_MENU.items()
         ],
-        "sizes": [{"id": key, "label": value["label"]} for key, value in SIZE_UPCHARGES.items()],
+        "sizes": [{"id": key, "label": value["label"], "sample_upcharge_pkr": value["upcharge"]} for key, value in SIZE_UPCHARGES.items()],
+        "crusts": [{"id": key, "label": value["label"], "sample_upcharge_pkr": value["upcharge"]} for key, value in CRUST_OPTIONS.items()],
+        "drinks": [{"id": key, "name": value["name"], "sample_price_pkr": value["price"]} for key, value in DRINK_MENU.items()],
+        "deals": [{"id": key, "name": value["name"], "sample_price_pkr": value["price"]} for key, value in DEAL_MENU.items()],
     }
 
 
@@ -157,7 +207,7 @@ def create_website_order(request: WebsiteOrderRequest):
         "fulfillment": fulfillment,
         "address": address if fulfillment == "delivery" else None,
     }
-    ORDER_EVENTS.insert(0, {
+    event = save_order_event({
         "order_id": order_id,
         "session_id": "website-" + order_id,
         "order": order,
@@ -165,23 +215,34 @@ def create_website_order(request: WebsiteOrderRequest):
         "source": "Website",
         "shop_order_id": None,
     })
+    ORDER_EVENTS.insert(0, event)
     return {"order_id": order_id, "status": "received", "message": "Your order request has been sent to the shop."}
 
 
 @app.get("/api/dashboard", include_in_schema=False)
-def dashboard_data():
-    active = [
-        {"session_id": sid, "awaiting": state.get("awaiting_field") or "in progress", "order": state.get("order", {})}
-        for sid, state in SESSIONS.items() if state.get("active")
-    ]
+def dashboard_data(_: str = Depends(require_dashboard_auth)):
     return {
-        "active_orders": active,
-        "orders": ORDER_EVENTS[:100],
-        "calls": CALL_EVENTS[:20],
-        "orders_today": len(ORDER_EVENTS),
-        "active_calls": sum(call.get("status") in {"Call received", "Taking order"} for call in CALL_EVENTS),
+        "active_orders": list_active_sessions(),
+        "orders": list_order_events(100),
+        "calls": list_call_events(20),
+        "orders_today": count_orders(),
+        "active_calls": sum(call.get("status") in {"Call received", "Taking order"} for call in list_call_events(100)),
         "api_connected": bool(os.getenv("ORDER_API_URL", "").strip()),
     }
+
+
+@app.post("/api/dashboard/orders/{order_id}/status", include_in_schema=False)
+def change_order_status(order_id: str, request: OrderStatusUpdate, _: str = Depends(require_dashboard_auth)):
+    if request.status not in ALLOWED_ORDER_STATUSES:
+        raise HTTPException(status_code=400, detail="Unsupported order status.")
+    event = update_order_status(order_id, request.status)
+    if event is None:
+        raise HTTPException(status_code=404, detail="Order not found.")
+    for index, current in enumerate(ORDER_EVENTS):
+        if current.get("order_id") == order_id:
+            ORDER_EVENTS[index] = event
+            break
+    return {"ok": True, "order": event}
 
 
 @app.post("/chat", response_model=ChatResponse)
@@ -222,18 +283,34 @@ def chat(request: ChatRequest):
             )
         )
         if session["active"] and session["awaiting_field"]:
-            reply += "\n\nContinuing your order: " + prompt_for_field(session["awaiting_field"], language)
+            reply += "\n\nContinuing your order: " + prompt_for_field(session["awaiting_field"], language, session["order"])
         return ChatResponse(session_id=session_id, reply=reply, sources=[], language=language)
 
     # Handle multi-turn order flow, while allowing mid-order shop questions
     if session["active"]:
         if is_side_question(user_message, session["awaiting_field"]):
+            semantic_answer = answer_shop_question(user_message)
+            if semantic_answer:
+                reply = semantic_answer["reply"]
+                reply += "\n\n" + ("آپ کے آرڈر کے لیے: " if language == "ur" else "Continuing your order: ") + prompt_for_field(session["awaiting_field"], language, session["order"])
+                return ChatResponse(session_id=session_id, reply=reply, sources=semantic_answer["sources"], language=language)
             matches = search_knowledge(user_message, n_results=2)
             relevant = [m["text"] for m in matches if m["distance"] <= 0.82]
             if relevant:
-                answer = "Here is what I found for you:\n\n" + "\n\n".join(relevant)
-                answer += "\n\n" + ("آپ کے آرڈر کے لیے: " if language == "ur" else "Continuing your order: ") + prompt_for_field(session["awaiting_field"], language)
+                answer = ("یہ معلومات ملیں:\n\n" if language == "ur" else "Here is what I found for you:\n\n") + "\n\n".join(relevant)
+                answer += "\n\n" + ("آپ کے آرڈر کے لیے: " if language == "ur" else "Continuing your order: ") + prompt_for_field(session["awaiting_field"], language, session["order"])
                 return ChatResponse(session_id=session_id, reply=answer, sources=relevant, language=language)
+            unknown = (
+                "معذرت، اس سوال کا تصدیق شدہ جواب میرے نوٹس میں نہیں ہے۔ آپ دکان سے پوچھ سکتی ہیں۔\n\nآپ کے آرڈر کے لیے: "
+                if language == "ur" else
+                "Sorry, I don't have a verified answer to that question in the shop notes. You can check with the shop.\n\nContinuing your order: "
+            )
+            return ChatResponse(
+                session_id=session_id,
+                reply=unknown + prompt_for_field(session["awaiting_field"], language, session["order"]),
+                sources=[],
+                language=language,
+            )
         reply = handle_order_turn(session_id, user_message, language)
         order_preview = None
         if assistant_confirmation and "confirmed in local prototype" in reply.lower():
@@ -245,6 +322,7 @@ def chat(request: ChatRequest):
                 event["source"] = "Website Assistant"
                 event["status"] = "Needs shop confirmation"
                 event.setdefault("order_id", uuid4().hex[:8].upper())
+                save_order_event(event)
                 order_preview = {**event["order"], "order_id": event["order_id"], "status": event["status"]}
             reply = (
                 f"شکریہ، {customer_name or 'آپ'}! آپ کی آرڈر درخواست Gojra Pizza ڈیش بورڈ پر پہنچ گئی ہے۔ "
@@ -264,7 +342,17 @@ def chat(request: ChatRequest):
             if request.customer_phone:
                 preview_session["customer_phone"] = request.customer_phone.strip()
                 preview_session["order"]["phone"] = request.customer_phone.strip()
+            save_session(session_id, preview_session)
         return ChatResponse(session_id=session_id, reply=reply, sources=[], language=language)
+
+    semantic_answer = answer_shop_question(user_message)
+    if semantic_answer:
+        return ChatResponse(
+            session_id=session_id,
+            reply=semantic_answer["reply"],
+            sources=semantic_answer["sources"],
+            language=language,
+        )
 
     matches = search_knowledge(user_message, n_results=2)
     # Filter out weak matches using ChromaDB cosine distance (lower is closer)
@@ -273,9 +361,9 @@ def chat(request: ChatRequest):
 
     if not relevant_matches:
         unknown_reply = (
-            "معذرت، اس کا جواب مینو کی معلومات میں نہیں ملا۔ پیزا، قیمت، سائز یا delivery کے بارے میں پوچھیں۔"
+            "میں Gojra Pizza کی معلومات دینے والا اسسٹنٹ ہوں۔ اس سوال کی تصدیق شدہ معلومات میرے پاس نہیں، دکان سے پوچھ کر بتا سکتا ہوں۔"
             if language == "ur" else
-            "I'm the Tony's Slice House Pizza Assistant! I couldn't find an exact match for that in our pizza knowledge base. Try asking about our menu, prices, sizes, opening hours, delivery, deals, or dietary options."
+            "I'm the Gojra Pizza assistant. I don't have verified information for that yet; please check with the shop."
         )
         return ChatResponse(
             session_id=session_id,
@@ -294,7 +382,9 @@ async def voice_incoming(request: Request):
     form = await _voice_form(request)
     await _check_twilio_signature(request, form)
     sid = form.get("CallSid", "unknown")
-    CALL_EVENTS.insert(0, {"call_sid": sid, "caller": form.get("From", "Unknown"), "status": "Taking order"})
+    call_event = {"call_sid": sid, "caller": form.get("From", "Unknown"), "status": "Taking order"}
+    CALL_EVENTS.insert(0, call_event)
+    save_call_event(call_event)
     opening = handle_order_turn(sid, "I want to order a pizza")
     return _twiml_gather("Hello, welcome to Gojra Pizza. " + opening, language="en")
 
@@ -313,7 +403,7 @@ async def voice_turn(request: Request):
     session = get_session(session_id)
     language = detect_language(speech, session.get("language", "en"))
     reply = handle_order_turn(session_id, speech, language)
-    call_event = next((call for call in CALL_EVENTS if call["call_sid"] == session_id), None)
+    call_event = next((call for call in CALL_EVENTS if call["call_sid"] == session_id), None) or get_call_event(session_id)
     if call_event:
         if "accepted" in reply.lower():
             call_event["status"] = "Order confirmed"
@@ -321,4 +411,5 @@ async def voice_turn(request: Request):
             call_event["status"] = "Cancelled"
         else:
             call_event["status"] = "Taking order"
+        save_call_event(call_event)
     return _twiml_gather(reply, language=language)
