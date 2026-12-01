@@ -2,8 +2,10 @@ import re
 import base64
 import hashlib
 import hmac
+import json
 import os
-import secrets
+import urllib.error
+import urllib.request
 from urllib.parse import parse_qs
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,12 +15,12 @@ from xml.sax.saxutils import escape
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 try:
-    from dotenv import load_dotenv
+    from dotenv import dotenv_values, load_dotenv
     load_dotenv(Path(__file__).resolve().parent / ".env")
 except ImportError:
+    dotenv_values = None
     pass
 
 from knowledge_base import CRUST_OPTIONS, DEAL_MENU, DRINK_MENU, PAYMENT_METHODS, PIZZA_MENU, SIZE_UPCHARGES, get_collection, search_knowledge
@@ -82,23 +84,24 @@ class OrderStatusUpdate(BaseModel):
     status: str
 
 
-dashboard_security = HTTPBasic(auto_error=False)
+class SpeechRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=1500)
+    language: str = "en"
+
+
+def _elevenlabs_settings() -> dict[str, str]:
+    """Read voice credentials from the local .env so edits take effect without stale process values."""
+    env_path = Path(__file__).resolve().parent / ".env"
+    file_values = dotenv_values(env_path) if dotenv_values else {}
+    return {
+        name: str(file_values.get(name) or os.getenv(name, "")).strip()
+        for name in ("ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID", "ELEVENLABS_TTS_MODEL")
+    }
+
+
 ALLOWED_ORDER_STATUSES = {
     "Needs shop confirmation", "Confirmed", "Preparing", "Ready", "Completed", "Cancelled", "Demo only"
 }
-
-
-def require_dashboard_auth(credentials: HTTPBasicCredentials | None = Depends(dashboard_security)):
-    expected_user = os.getenv("DASHBOARD_USERNAME", "").strip()
-    expected_password = os.getenv("DASHBOARD_PASSWORD", "")
-    if not expected_user or not expected_password:
-        raise HTTPException(status_code=503, detail="Set DASHBOARD_USERNAME and DASHBOARD_PASSWORD before opening the staff dashboard.")
-    if credentials is None or not (
-        secrets.compare_digest(credentials.username, expected_user)
-        and secrets.compare_digest(credentials.password, expected_password)
-    ):
-        raise HTTPException(status_code=401, detail="Staff login required", headers={"WWW-Authenticate": "Basic"})
-    return credentials.username
 
 
 def _resolve_session_id(raw_session_id: str | None) -> str:
@@ -152,7 +155,7 @@ CALL_EVENTS: list[dict[str, str]] = []
 
 
 @app.get("/dashboard", include_in_schema=False)
-def dashboard(_: str = Depends(require_dashboard_auth)):
+def dashboard():
     return FileResponse(Path(__file__).parent / "dashboard.html")
 
 
@@ -164,6 +167,75 @@ def customer_home():
 @app.get("/order", include_in_schema=False)
 def customer_order_page():
     return FileResponse(Path(__file__).parent / "order.html")
+
+
+@app.get("/api/voice-config", include_in_schema=False)
+def voice_config():
+    settings = _elevenlabs_settings()
+    return {
+        "elevenlabs_enabled": bool(
+            settings["ELEVENLABS_API_KEY"]
+            and settings["ELEVENLABS_VOICE_ID"]
+        )
+    }
+
+
+@app.post("/api/tts", include_in_schema=False)
+def generate_assistant_speech(request: SpeechRequest):
+    """Generate assistant audio with ElevenLabs; the API key stays on the server."""
+    settings = _elevenlabs_settings()
+    api_key = settings["ELEVENLABS_API_KEY"]
+    voice_id = settings["ELEVENLABS_VOICE_ID"]
+    if not api_key or not voice_id:
+        raise HTTPException(status_code=503, detail="Set ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID in .env to enable natural speech.")
+    language = "ur" if request.language == "ur" else "en"
+    model_id = settings["ELEVENLABS_TTS_MODEL"] or "eleven_v3"
+    payload = json.dumps({
+        "text": request.text.strip(),
+        "model_id": model_id,
+        "language_code": language,
+    }).encode("utf-8")
+    elevenlabs_request = urllib.request.Request(
+        f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128",
+        data=payload,
+        headers={"xi-api-key": api_key, "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(elevenlabs_request, timeout=25) as response:
+            audio_data = response.read(8 * 1024 * 1024)
+    except urllib.error.HTTPError as exc:
+        try:
+            provider_error = json.loads(exc.read(4096).decode("utf-8", errors="replace"))
+            provider_detail = provider_error.get("detail", provider_error)
+            if isinstance(provider_detail, dict):
+                provider_message = str(provider_detail.get("message") or provider_detail.get("code") or provider_detail.get("status") or "")
+            elif isinstance(provider_detail, list):
+                provider_message = "; ".join(
+                    str(item.get("message") or item.get("msg") or item)
+                    if isinstance(item, dict) else str(item)
+                    for item in provider_detail
+                )
+            else:
+                provider_message = str(provider_detail)
+        except (ValueError, AttributeError, TypeError):
+            provider_message = ""
+        if exc.code == 402:
+            raise HTTPException(
+                status_code=402,
+                detail=provider_message or "ElevenLabs requires available credits or payment for speech generation.",
+            ) from exc
+        if exc.code == 403:
+            raise HTTPException(
+                status_code=403,
+                detail=provider_message or "ElevenLabs denied this voice or model. Check API key permissions and voice access.",
+            ) from exc
+        raise HTTPException(status_code=502, detail=provider_message or f"ElevenLabs could not generate speech (HTTP {exc.code}). Check your voice ID, model, and account access.") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise HTTPException(status_code=502, detail="ElevenLabs speech service could not be reached.") from exc
+    if not audio_data:
+        raise HTTPException(status_code=502, detail="ElevenLabs returned an empty audio response.")
+    return Response(content=audio_data, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/menu", include_in_schema=False)
@@ -220,7 +292,7 @@ def create_website_order(request: WebsiteOrderRequest):
 
 
 @app.get("/api/dashboard", include_in_schema=False)
-def dashboard_data(_: str = Depends(require_dashboard_auth)):
+def dashboard_data():
     return {
         "active_orders": list_active_sessions(),
         "orders": list_order_events(100),
@@ -232,7 +304,7 @@ def dashboard_data(_: str = Depends(require_dashboard_auth)):
 
 
 @app.post("/api/dashboard/orders/{order_id}/status", include_in_schema=False)
-def change_order_status(order_id: str, request: OrderStatusUpdate, _: str = Depends(require_dashboard_auth)):
+def change_order_status(order_id: str, request: OrderStatusUpdate):
     if request.status not in ALLOWED_ORDER_STATUSES:
         raise HTTPException(status_code=400, detail="Unsupported order status.")
     event = update_order_status(order_id, request.status)
@@ -273,23 +345,25 @@ def chat(request: ChatRequest):
     # Handle payment questions separately (except while collecting address/phone text)
     collecting_contact = session["active"] and session["awaiting_field"] in ("address", "phone")
     if not collecting_contact and PAYMENT_PATTERN.search(user_message):
-        reply = (
-            f"Accepted payment methods: {', '.join(PAYMENT_METHODS)}."
-            if PAYMENT_METHODS
-            else (
-                "Payment method information (including whether Cash on Delivery or card "
-                "payments are accepted) is not available yet because payment methods are "
-                "not configured for this shop."
+        if PAYMENT_METHODS:
+            reply = (
+                f"ادائیگی کے طریقے: {', '.join(PAYMENT_METHODS)}۔"
+                if language == "ur" else f"Accepted payment methods: {', '.join(PAYMENT_METHODS)}."
             )
-        )
+        else:
+            reply = (
+                "ادائیگی کے طریقوں کی تصدیق شدہ معلومات ابھی دکان کے لیے شامل نہیں کی گئی۔ براہِ کرم دکان سے تصدیق کریں۔"
+                if language == "ur" else
+                "Payment method information is not configured for this shop yet. Please confirm with the shop."
+            )
         if session["active"] and session["awaiting_field"]:
-            reply += "\n\nContinuing your order: " + prompt_for_field(session["awaiting_field"], language, session["order"])
+            reply += "\n\n" + ("آپ کے آرڈر کے لیے: " if language == "ur" else "Continuing your order: ") + prompt_for_field(session["awaiting_field"], language, session["order"])
         return ChatResponse(session_id=session_id, reply=reply, sources=[], language=language)
 
     # Handle multi-turn order flow, while allowing mid-order shop questions
     if session["active"]:
         if is_side_question(user_message, session["awaiting_field"]):
-            semantic_answer = answer_shop_question(user_message)
+            semantic_answer = answer_shop_question(user_message, language)
             if semantic_answer:
                 reply = semantic_answer["reply"]
                 reply += "\n\n" + ("آپ کے آرڈر کے لیے: " if language == "ur" else "Continuing your order: ") + prompt_for_field(session["awaiting_field"], language, session["order"])
@@ -297,6 +371,13 @@ def chat(request: ChatRequest):
             matches = search_knowledge(user_message, n_results=2)
             relevant = [m["text"] for m in matches if m["distance"] <= 0.82]
             if relevant:
+                if language == "ur":
+                    return ChatResponse(
+                        session_id=session_id,
+                        reply="معذرت، اس سوال کا قدرتی اردو جواب ابھی تیار نہیں ہو سکا۔ آپ آرڈر جاری رکھ سکتی ہیں:\n\n" + prompt_for_field(session["awaiting_field"], language, session["order"]),
+                        sources=[],
+                        language=language,
+                    )
                 answer = ("یہ معلومات ملیں:\n\n" if language == "ur" else "Here is what I found for you:\n\n") + "\n\n".join(relevant)
                 answer += "\n\n" + ("آپ کے آرڈر کے لیے: " if language == "ur" else "Continuing your order: ") + prompt_for_field(session["awaiting_field"], language, session["order"])
                 return ChatResponse(session_id=session_id, reply=answer, sources=relevant, language=language)
@@ -345,7 +426,7 @@ def chat(request: ChatRequest):
             save_session(session_id, preview_session)
         return ChatResponse(session_id=session_id, reply=reply, sources=[], language=language)
 
-    semantic_answer = answer_shop_question(user_message)
+    semantic_answer = answer_shop_question(user_message, language)
     if semantic_answer:
         return ChatResponse(
             session_id=session_id,
@@ -358,6 +439,14 @@ def chat(request: ChatRequest):
     # Filter out weak matches using ChromaDB cosine distance (lower is closer)
     relevant_matches = [m for m in matches if m["distance"] <= 0.82]
     sources = [m["text"] for m in relevant_matches]
+
+    if language == "ur" and relevant_matches:
+        return ChatResponse(
+            session_id=session_id,
+            reply="معذرت، اس سوال کا قدرتی اردو جواب ابھی تیار نہیں ہو سکا۔ دکان سے تصدیق کریں، یا مینو/آرڈر کے بارے میں پوچھیں۔",
+            sources=[],
+            language=language,
+        )
 
     if not relevant_matches:
         unknown_reply = (

@@ -239,8 +239,10 @@ def _next_missing_field(order: dict[str, Any]) -> str | None:
     if order["fulfillment"] == "delivery":
         if not order["address"]:
             return "address"
-        if not order["phone"]:
-            return "phone"
+    # Collect a callback number after the customer has finished choosing items,
+    # regardless of whether the order is delivery or pickup.
+    if not order.get("phone"):
+        return "phone"
     return None
 
 
@@ -264,7 +266,7 @@ def prompt_for_field(field: str | None, language: str = "en", order: dict[str, A
             "extras": "کیا demo menu سے کوئی drink یا Family Bundle شامل کرنا ہے؟ Cola 500 ml Rs 120، Water 500 ml Rs 70، یا 2 Medium pizzas + 1 Cola والا Family Bundle Rs 1600۔ کچھ نہیں تو 'نہیں' کہیں۔ یہ سب sample prices ہیں۔",
             "fulfillment": "آرڈر گھر پر منگوانا ہے یا خود لے جائیں گے؟ Delivery یا pickup بتائیں۔",
             "address": "براہِ کرم delivery کے لیے مکمل پتہ بتائیں۔",
-            "phone": "دکان کے رابطے کے لیے اپنا فون نمبر بتائیں۔",
+            "phone": "آرڈر کی تفصیل مکمل ہے۔ اب تصدیق کے لیے اپنا فون نمبر بتائیں۔",
             "confirmation": "کیا آرڈر کی یہ تفصیل درست ہے؟ تصدیق کے لیے ہاں، منسوخ کرنے کے لیے نہیں کہیں۔",
         }
         return prompts_ur.get(base_field, "")
@@ -279,7 +281,7 @@ def prompt_for_field(field: str | None, language: str = "en", order: dict[str, A
         "extras": "Would you like any demo extras? Cola 500 ml (Rs 120), Water 500 ml (Rs 70), or the Family Bundle (2 medium pizzas + 1 cola, Rs 1600). Reply 'no' to skip. Prices are samples.",
         "fulfillment": "Would you like delivery or pickup?",
         "address": "Please share your delivery address.",
-        "phone": "Please share your phone number for delivery.",
+        "phone": "Your order details are ready. Please share your phone number so the shop can confirm it.",
         "confirmation": "Please say 'yes' to confirm these order details or 'no' to cancel.",
     }
     return prompts.get(base_field, "")
@@ -568,13 +570,21 @@ def _handle_order_turn(session_id: str, message: str, language: str | None = Non
                 # to a live shop API. Phone sessions can use the configured shop API.
                 api_result = None if session_id.startswith("preview-") else submit_order(session_id, confirmed_order)
             except OrderApiError:
-                return "I couldn't send your order to the shop right now. Your details are saved in this call; please try confirming again or call the shop directly."
+                return (
+                    "آپ کا آرڈر دکان کو نہیں بھیجا جا سکا۔ تفصیلات محفوظ ہیں؛ دوبارہ تصدیق کریں یا دکان سے براہِ راست رابطہ کریں۔"
+                    if session.get("language") == "ur" else
+                    "I couldn't send your order to the shop right now. Your details are saved in this call; please try confirming again or call the shop directly."
+                )
             if api_result is None:
                 # Browser preview sessions may place clearly labeled demo orders
                 # without an external shop API; real calls still require the API.
                 is_browser_preview = session_id.startswith("preview-")
                 if not is_browser_preview and os.getenv("ALLOW_LOCAL_ORDER_CONFIRMATION", "").lower() != "true":
-                    return "Your details are ready, but the shop order system isn't connected yet. Please call the shop directly to place this order."
+                    return (
+                        "آپ کی تفصیلات تیار ہیں، مگر دکان کا آرڈر سسٹم ابھی منسلک نہیں۔ آرڈر دینے کے لیے دکان سے براہِ راست رابطہ کریں۔"
+                        if session.get("language") == "ur" else
+                        "Your details are ready, but the shop order system isn't connected yet. Please call the shop directly to place this order."
+                    )
                 CONFIRMED_PROTOTYPE_ORDERS.setdefault(session_id, []).append(confirmed_order)
                 event = save_order_event({"session_id": session_id, "order": confirmed_order.copy(), "status": "Demo only", "shop_order_id": None})
                 ORDER_EVENTS.insert(0, event)

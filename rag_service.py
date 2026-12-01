@@ -67,14 +67,16 @@ def _get_components():
         [
             (
                 "system",
-                "You are Gojra Pizza's assistant. Answer in the same language as the customer "
-                "(Urdu, Roman Urdu, or English). Use only the supplied shop notes. Never make "
+                "You are Gojra Pizza's assistant. Follow the requested response language exactly. "
+                "If response_language is ur, answer entirely in Urdu script and translate the "
+                "relevant shop notes into natural Urdu; keep only product/brand names in English. "
+                "If response_language is en, answer in English. Use only the supplied shop notes. Never make "
                 "up a price, ingredient, opening time, address, delivery promise, or deal. "
                 "The menu may be marked DEMO ONLY; state clearly that demo prices need shop "
                 "confirmation. If the notes do not contain the answer, say you do not have "
                 "that information and offer to ask the shop. Keep the reply short and natural."
             ),
-            ("human", "Customer question: {question}\n\nRelevant shop notes:\n{context}"),
+            ("human", "Response language: {response_language}\nCustomer question: {question}\n\nRelevant shop notes:\n{context}"),
         ]
     )
     answer_chain = prompt | model | StrOutputParser()
@@ -82,7 +84,7 @@ def _get_components():
     return _vector_store, _answer_chain
 
 
-def answer_shop_question(question: str) -> dict | None:
+def answer_shop_question(question: str, language: str = "en") -> dict | None:
     """Return a grounded natural answer, or None when Gemini is not configured."""
     try:
         components = _get_components()
@@ -92,7 +94,11 @@ def answer_shop_question(question: str) -> dict | None:
         retriever = store.as_retriever(search_kwargs={"k": 3})
         documents = retriever.invoke(question)
         context = "\n\n".join(document.page_content for document in documents)
-        answer = chain.invoke({"question": question, "context": context})
+        answer = chain.invoke({
+            "question": question,
+            "context": context,
+            "response_language": "ur" if language == "ur" else "en",
+        })
         sources = [document.metadata.get("source", "shop knowledge") for document in documents]
         return {"reply": answer, "sources": sources}
     except Exception:

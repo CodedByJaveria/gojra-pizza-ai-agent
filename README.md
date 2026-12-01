@@ -22,12 +22,15 @@ The Gemini key previously pasted in chat should be revoked/rotated in Google AI 
 - `storage.py` — SQLite persistence for sessions, order requests, and call activity in `pizza_assistant.sqlite3`.
 - `integrations.py` — Sends a confirmed phone order to an external order API only when `ORDER_API_URL` is configured.
 - `order.html` — Customer-facing menu, language choice, text chat, browser microphone and order receipt.
+- `/api/tts` in `main.py` — Generates natural ElevenLabs audio for browser assistant replies through the Text to Speech API. The API key stays on the server; browser code receives only audio bytes.
 - `dashboard.html` — Recent order requests, call activity, and staff status controls.
 - `.env.example` — Safe template for local secrets/settings; copy it to `.env` and edit the local copy.
 
 ## Gemini and vector search
 
 When `GOOGLE_API_KEY` is set, `rag_service.py` uses `GEMINI_EMBEDDING_MODEL` (default `gemini-embedding-001`) to vectorize shop notes into the `pizza_knowledge_semantic_v1` Chroma collection. For a question, it retrieves the closest notes and `GEMINI_CHAT_MODEL` (default `gemini-3.5-flash-lite`) writes a same-language answer based on those notes. `order_nlu.py` uses the same chat model to parse natural order wording. If the key, network, or Gemini request is unavailable, shop Q&A falls back to the local Chroma search and order parsing falls back to rules.
+
+For natural website speech, add `ELEVENLABS_API_KEY` and an Urdu-capable `ELEVENLABS_VOICE_ID` to `.env`. The customer page sends the assistant reply and selected language (`ur`/`en`) to `/api/tts`; the backend calls ElevenLabs Text to Speech with `eleven_v3` and returns MP3 audio. If ElevenLabs is not configured or fails, browser speech synthesis remains the fallback. The RAG prompt is also told explicitly to answer fully in Urdu script when Urdu is selected. Choose a voice trained for Urdu for the best pronunciation.
 
 There are two Chroma collections: the original offline lexical collection (`pizza_knowledge`) and the Gemini-embedded semantic collection (`pizza_knowledge_semantic_v1`). Both persist under `chroma_db/`. SQLite records persist separately in `pizza_assistant.sqlite3`.
 
@@ -45,6 +48,7 @@ For phone calls, deploy to a public HTTPS host, configure `TWILIO_AUTH_TOKEN`, a
 
 - `GOOGLE_API_KEY` — new Gemini API key, kept in `.env`.
 - `GEMINI_CHAT_MODEL`, `GEMINI_EMBEDDING_MODEL` — optional model overrides.
+- `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`, `ELEVENLABS_TTS_MODEL` — optional natural website voice; choose an Urdu-capable voice ID in your ElevenLabs account. The default model is `eleven_v3`.
 - `DASHBOARD_USERNAME`, `DASHBOARD_PASSWORD` — required staff dashboard login.
 - `APP_DB_PATH` — optional SQLite path; defaults to `pizza_assistant.sqlite3` beside `main.py`.
 - `ORDER_API_URL`, `ORDER_API_TOKEN` — optional shop order system endpoint.
